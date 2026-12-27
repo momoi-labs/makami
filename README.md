@@ -1,0 +1,77 @@
+# makami
+
+Authentication and HTTP security primitives for Rust web services.
+
+`makami` is a single crate (`edition = "2024"`, MSRV `1.98`, `#![forbid(unsafe_code)]`)
+with opt-in Cargo features and explicit security configuration (no silent defaults).
+
+## Cargo Features
+
+| Feature | Default | What it enables |
+| --- | --- | --- |
+| `token` | Yes | 32-byte CSPRNG hex tokens (`new_token`), SHA-256 hashing (`hash_token`), and shape checks (`is_valid_token`). |
+| `cookie` | Yes | Multi-cookie `SessionCookie` with `__Host-` prefix promotion (`CookiePromotions`), `clear_headers`, `replace_headers`, and dual-variant hash extraction. |
+| `password` | No | Bounded Argon2id `PasswordPool` (`Semaphore` + `spawn_blocking` + `DUMMY_HASH`), single-flight/backoff `PasswordLimiter`, temporary password generation, password policy (`>= 12` chars), and username/email normalization. |
+| `axum` | No | `TrustedProxies` + `resolve_client_ip` (RFC-reserved & Cloudflare filtering, IPv6 `/64` masking), configurable `RouteLimits`, RAII `MailLimiter`/`MailSlot`, and `ProtectLayer` / `protect_middleware` (CSRF, security headers, cookie promotion). |
+| `mail` | No | `Mailer` supporting Resend, SMTP (`lettre` + `rustls`/`aws-lc-rs`), stdout, and an in-memory test sink, with fail-fast HTTPS validation (`validate(https, allow_stdout)`). |
+| `postgres` | No | PostgreSQL 19 schema-agnostic session helpers (`postgres::ops`) plus the restricted `/app` + `/admin` store kit (`postgres::store`) using native `uuidv7()`, `clock_timestamp()` atomic link redemption, `FOR SHARE` password revalidation, and immediate revocation on block/disable. |
+
+## Quick Examples
+
+### Independent `/app` and `/admin` session cookies
+
+```rust
+use makami::cookie::SessionCookie;
+
+let secure = true;
+let host_prefix = true;
+let app_cookie = SessionCookie::new("app_session", secure, host_prefix)?;
+let admin_cookie = SessionCookie::new("admin_session", secure, host_prefix)?;
+
+assert_eq!(app_cookie.active_name(), "__Host-app_session");
+assert_eq!(admin_cookie.active_name(), "__Host-admin_session");
+# Ok::<(), makami::cookie::CookieError>(())
+```
+
+### Axum protection middleware with explicit route limits
+
+```rust,ignore
+use std::sync::Arc;
+use std::time::Duration;
+use axum::http::{HeaderValue, Method};
+use makami::axum::{
+    CspPolicy, ProtectConfig, ProtectLayer, RouteLimits, RouteRule, TrustedProxies,
+};
+
+let limits = Arc::new(RouteLimits::new(vec![
+    RouteRule::new(Method::POST, "/api/auth/link", 100, Duration::from_secs(300)),
+    RouteRule::new(Method::POST, "/api/auth/link/{token}", 150, Duration::from_secs(60)),
+    RouteRule::new(Method::POST, "/api/admin/login", 20, Duration::from_secs(900)),
+]));
+
+let config = ProtectConfig::new(["https://example.com"], TrustedProxies::parse("10.0.0.1", None)?, true)
+    .with_hsts(HeaderValue::from_static("max-age=31536000"))
+    .with_csp(CspPolicy::enforced(HeaderValue::from_static("default-src 'self'")))
+    .with_route_limits(limits)
+    .with_cookie_promotion(true);
+
+let router = router.route_layer(ProtectLayer::new(config));
+```
+
+### PostgreSQL 19 store kit
+
+`migrations/0001_makami_auth.sql` is exposed both as `makami::postgres::SCHEMA_SQL`
+(to copy into an application's own numbered migrations without `_sqlx_migrations`
+version collisions) and via `makami::postgres::migrator()`.
+
+## Local Development
+
+```bash
+mise run db              # start PostgreSQL 19 on 127.0.0.1:55442
+mise run lint-migrations # lint SQL migrations with Squawk
+mise run check           # fmt, squawk, feature-matrix clippy, rustdoc, and all tests
+```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
