@@ -1,0 +1,21 @@
+# Local PostgreSQL 19 instance for makami integration tests (`mise run db`).
+# Listens on 127.0.0.1:55442 via host networking so Compose creates no Docker network.
+services:
+  postgres:
+    image: postgres:19
+    network_mode: host
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=55442"]
+    environment:
+      POSTGRES_USER: makami
+      POSTGRES_PASSWORD: makami
+      POSTGRES_DB: makami
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "55442", "-U", "makami"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  postgres:
