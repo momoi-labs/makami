@@ -1,0 +1,37 @@
+[tools]
+rust = { version = "1.98", components = "rustfmt,clippy" }
+"github:sbdchd/squawk" = "2.73.0"
+
+[tasks.db]
+description = "Start PostgreSQL 19 in Docker and wait until it accepts connections"
+run = "docker compose up -d --wait postgres"
+
+[tasks.down]
+description = "Stop the PostgreSQL container (pass -- -v to also delete the volume)"
+run = "docker compose down"
+
+[tasks.lint-migrations]
+description = "Lint SQL migrations with Squawk"
+run = "squawk migrations/*.sql"
+
+[tasks.check]
+description = "Run every check that CI runs"
+depends = ["db"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+cargo fmt --all --check
+squawk migrations/*.sql
+cargo clippy --no-default-features --all-targets -- -D warnings
+for feat in "" "password" "axum" "mail" "postgres" "postgres,password"; do
+  cargo clippy --no-default-features --features "token,cookie${feat:+,$feat}" --all-targets -- -D warnings
+done
+cargo clippy --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+cargo test --no-default-features
+cargo test
+cargo test --no-default-features --features password
+cargo test --no-default-features --features axum
+cargo test --no-default-features --features mail
+DATABASE_URL="${DATABASE_URL:-postgres://makami:makami@127.0.0.1:55442/makami}" cargo test --all-features
+"""
