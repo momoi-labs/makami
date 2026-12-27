@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format, Clippy, Docs & Migrations
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Squawk migration lint
+        run: squawk migrations/*.sql
+      - name: Clippy feature matrix
+        run: |
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          for feat in "" "password" "axum" "mail" "postgres" "postgres,password"; do
+            cargo clippy --no-default-features --features "token,cookie${feat:+,$feat}" --all-targets -- -D warnings
+          done
+          cargo clippy --all-features --all-targets -- -D warnings
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --all-features --no-deps
+      - name: Package hygiene check
+        run: cargo package --allow-dirty --list
+
+  test:
+    name: Test Matrix & PostgreSQL 19
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: makami
+          POSTGRES_PASSWORD: makami
+          POSTGRES_DB: makami
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U makami"
+          --health-interval 1s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://makami:makami@localhost:5432/makami
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: short
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - uses: Swatinem/rust-cache@v2
+      - name: Test feature combinations
+        run: |
+          cargo test --no-default-features
+          cargo test
+          cargo test --no-default-features --features password
+          cargo test --no-default-features --features axum
+          cargo test --no-default-features --features mail
+          cargo test --all-features
