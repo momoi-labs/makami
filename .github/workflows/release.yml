@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish makami to crates.io
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Check crates.io publication state
+        id: crate
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "makami") | .version')
+          if [ -z "$version" ]; then
+            echo "Could not resolve makami version from Cargo.toml." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}." >&2
+            exit 1
+          fi
+
+          crate_status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'momoi-labs/makami release' \
+            "https://crates.io/api/v1/crates/makami")
+
+          case "$crate_status" in
+            200)
+              echo "crate_exists=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "crate_exists=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              cat <<'EOF'
+          makami does not exist on crates.io yet.
+          Trusted Publishing cannot create a brand-new crate. Complete the one-time bootstrap:
+            1. Publish the initial version manually: `cargo publish --locked`
+            2. Open https://crates.io/crates/makami/settings and add a GitHub Trusted Publisher:
+               - Repository owner: momoi-labs
+               - Repository name:  makami
+               - Workflow filename: release.yml
+               - Environment:      (leave empty)
+            3. Re-run this workflow via workflow_dispatch (or merge the next version bump).
+          EOF
+              exit 0
+              ;;
+            *)
+              echo "Unexpected crates.io HTTP status $crate_status for makami." >&2
+              exit 1
+              ;;
+          esac
+
+          version_status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'momoi-labs/makami release' \
+            "https://crates.io/api/v1/crates/makami/${version}")
+
+          case "$version_status" in
+            200)
+              echo "makami ${version} is already published on crates.io."
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "makami ${version} is not yet published on crates.io."
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unexpected crates.io HTTP status $version_status for makami ${version}." >&2
+              exit 1
+              ;;
+          esac
+      - name: Mint short-lived crates.io token
+        id: crates-io
+        if: steps.crate.outputs.should_publish == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish makami to crates.io
+        if: steps.crate.outputs.should_publish == 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+      - name: Create tag and GitHub Release
+        if: steps.crate.outputs.crate_exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.crate.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists."
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            gh release create "$tag" --title "$tag" --generate-notes
+          else
+            gh release create "$tag" --target "${GITHUB_SHA}" --title "$tag" --generate-notes
+          fi

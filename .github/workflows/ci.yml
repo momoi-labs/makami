@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -23,7 +24,7 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all --check
@@ -40,8 +41,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --all-features --no-deps
-      - name: Package hygiene check
-        run: cargo package --allow-dirty --list
+      - name: Package verification
+        run: |
+          cargo package --locked --list
+          cargo package --locked
 
   test:
     name: Test Matrix & PostgreSQL 19
@@ -67,7 +70,7 @@ jobs:
       RUST_BACKTRACE: short
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
       - name: Test feature combinations
         run: |
