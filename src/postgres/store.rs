@@ -783,7 +783,8 @@ impl AdminStore {
     }
 
     /// Verify a staff login with bounded Argon2id + [`PasswordLimiter`], then revalidate
-    /// `(id, username, password_hash, disabled_at IS NULL)` under `FOR SHARE` before issuing a session.
+    /// `(id, username, password_hash, disabled_at IS NULL)` under `FOR NO KEY UPDATE` before
+    /// consuming any temporary password and issuing a session.
     #[cfg(feature = "password")]
     #[allow(clippy::too_many_arguments)]
     pub async fn login(
