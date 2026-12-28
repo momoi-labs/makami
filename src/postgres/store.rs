@@ -1,5 +1,6 @@
 //! Restricted `/app` (magic-link allowlist) and `/admin` (staff password) PostgreSQL 19 store kit.
 
+use std::fmt;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -18,7 +19,7 @@ use crate::token::{hash_token, is_valid_token, new_token};
 
 #[cfg(feature = "password")]
 use crate::password::{
-    PasswordError, PasswordLimiter, PasswordPolicy, PasswordPool, RateLimited,
+    DUMMY_HASH, PasswordError, PasswordLimiter, PasswordPolicy, PasswordPool, RateLimited,
     generate_temp_password, normalize_username,
 };
 #[cfg(feature = "password")]
@@ -112,7 +113,7 @@ pub struct AccountSummary {
 }
 
 /// Result of requesting a one-time `/app` magic login link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CreateLinkOutcome {
     /// A fresh one-time link was created and is ready to dispatch via email.
     Created {
@@ -131,6 +132,28 @@ pub enum CreateLinkOutcome {
     Blocked,
     /// Another link was issued for this account within the cooldown window.
     Cooldown,
+}
+
+impl fmt::Debug for CreateLinkOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Created {
+                account_id,
+                email,
+                token: _,
+                expires_at,
+            } => f
+                .debug_struct("Created")
+                .field("account_id", account_id)
+                .field("email", email)
+                .field("token", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Blocked => f.write_str("Blocked"),
+            Self::Cooldown => f.write_str("Cooldown"),
+        }
+    }
 }
 
 /// Non-destructive preview metadata for an unspent, unexpired login link.
@@ -295,7 +318,7 @@ impl AppStore {
         let email = normalize_email_internal(raw_email)?;
         let mut tx = self.pool.begin().await?;
         let account: Option<(Uuid, bool)> =
-            sqlx::query_as("SELECT id, allowed FROM accounts WHERE email = $1 FOR SHARE")
+            sqlx::query_as("SELECT id, allowed FROM accounts WHERE email = $1 FOR NO KEY UPDATE")
                 .bind(&email)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -325,8 +348,8 @@ impl AppStore {
         let token = new_token();
         let token_hash = hash_token(&token);
         let expires_at: DateTime<Utc> = sqlx::query_scalar(
-            "INSERT INTO login_links (account_id, token_hash, expires_at) \
-             VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3)) \
+            "INSERT INTO login_links (account_id, token_hash, expires_at, created_at) \
+             VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3), clock_timestamp()) \
              RETURNING expires_at",
         )
         .bind(account_id)
@@ -383,13 +406,11 @@ impl AppStore {
         }
         let token_hash = hash_token(token);
         let mut tx = self.pool.begin().await?;
-        let link_account: Option<Uuid> = sqlx::query_scalar(
-            "SELECT account_id FROM login_links \
-             WHERE token_hash = $1 AND spent_at IS NULL AND expires_at > clock_timestamp()",
-        )
-        .bind(token_hash.as_slice())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let link_account: Option<Uuid> =
+            sqlx::query_scalar("SELECT account_id FROM login_links WHERE token_hash = $1")
+                .bind(token_hash.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
         let Some(account_id) = link_account else {
             return Ok(None);
         };
@@ -403,14 +424,24 @@ impl AppStore {
         let Some((id, email, name, allowed)) = account_row else {
             return Ok(None);
         };
-        let spent: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE login_links SET spent_at = clock_timestamp() \
+        let locked_link: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM login_links \
              WHERE token_hash = $1 AND account_id = $2 \
-               AND spent_at IS NULL AND expires_at > clock_timestamp() \
-             RETURNING id",
+             FOR UPDATE",
         )
         .bind(token_hash.as_slice())
         .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(link_id) = locked_link else {
+            return Ok(None);
+        };
+        let spent: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE login_links SET spent_at = clock_timestamp() \
+             WHERE id = $1 AND spent_at IS NULL AND expires_at > clock_timestamp() \
+             RETURNING id",
+        )
+        .bind(link_id)
         .fetch_optional(&mut *tx)
         .await?;
         if spent.is_none() {
@@ -520,7 +551,7 @@ pub struct AdminUserSummary {
 
 /// Newly created `/admin` staff account with its one-time temporary password.
 #[cfg(feature = "password")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreatedAdmin {
     /// UUIDv7 staff identifier.
     pub id: Uuid,
@@ -530,11 +561,21 @@ pub struct CreatedAdmin {
     pub temporary_password: String,
 }
 
+#[cfg(feature = "password")]
+impl fmt::Debug for CreatedAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedAdmin")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("temporary_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Outcome of an `/admin` staff password login attempt.
 #[cfg(feature = "password")]
-#[derive(Debug)]
 pub enum AdminLoginOutcome {
-    /// Credentials verified and revalidated under `FOR SHARE`; session cookies issued.
+    /// Credentials verified and revalidated under row lock; session cookies issued.
     Authenticated {
         /// Authenticated staff user.
         user: AdminUser,
@@ -545,11 +586,23 @@ pub enum AdminLoginOutcome {
     InvalidCredentials,
 }
 
+#[cfg(feature = "password")]
+impl fmt::Debug for AdminLoginOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authenticated { user, cookies: _ } => f
+                .debug_struct("Authenticated")
+                .field("user", user)
+                .field("cookies", &"[REDACTED]")
+                .finish(),
+            Self::InvalidCredentials => f.write_str("InvalidCredentials"),
+        }
+    }
+}
+
 /// Which existing `admin_sessions` to keep when rotating a staff password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRetention {
-    /// Leave all existing sessions untouched.
-    KeepAll,
     /// Revoke every session except the one matching this SHA-256 token hash.
     KeepOnly([u8; 32]),
     /// Revoke every existing session for the staff user.
@@ -774,7 +827,7 @@ impl AdminStore {
         let revalidated: Option<(Uuid, String, bool)> = sqlx::query_as(
             "SELECT id, username, password_temporary FROM admin_users \
              WHERE id = $1 AND username = $2 AND password_hash = $3 AND disabled_at IS NULL \
-             FOR SHARE",
+             FOR NO KEY UPDATE",
         )
         .bind(id)
         .bind(&username)
@@ -784,6 +837,17 @@ impl AdminStore {
         let Some((id, username, must_change_password)) = revalidated else {
             return Ok(AdminLoginOutcome::InvalidCredentials);
         };
+        if must_change_password {
+            sqlx::query(
+                "UPDATE admin_users SET password_hash = $1 \
+                 WHERE id = $2 AND password_hash = $3 AND password_temporary = true",
+            )
+            .bind(DUMMY_HASH)
+            .bind(id)
+            .bind(&stored_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         purge_expired_sessions(&mut tx, &SessionTable::ADMIN).await?;
         let cookies = replace_session_in(
@@ -831,7 +895,6 @@ impl AdminStore {
             return Err(StoreError::NotFound);
         }
         match retention {
-            SessionRetention::KeepAll => {}
             SessionRetention::KeepOnly(keep_hash) => {
                 sqlx::query(
                     "DELETE FROM admin_sessions \

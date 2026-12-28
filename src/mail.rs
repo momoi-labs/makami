@@ -1,6 +1,7 @@
 //! Email dispatch via Resend, SMTP (`lettre`), stdout, or an in-memory test sink,
 //! with fail-fast HTTPS validation.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -46,7 +47,7 @@ pub struct SentMail {
 }
 
 /// Explicit configuration for constructing a [`Mailer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MailConfig {
     /// Required sender mailbox (for example `"App <no-reply@example.com>"`).
     pub from: String,
@@ -54,6 +55,19 @@ pub struct MailConfig {
     pub resend_api_key: Option<String>,
     /// Optional SMTP URL (for example `"smtps://user:pass@smtp.example.com"`).
     pub smtp_url: Option<String>,
+}
+
+impl fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("from", &self.from)
+            .field(
+                "resend_api_key",
+                &self.resend_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("smtp_url", &self.smtp_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl MailConfig {
@@ -292,5 +306,16 @@ mod tests {
         assert_eq!(captured[0].to, "user@example.test");
         assert_eq!(captured[0].subject, "Sign in");
         assert_eq!(captured[0].text, "https://example.test/link");
+    }
+
+    #[test]
+    fn mail_config_debug_redacts_secrets() {
+        let cfg = MailConfig::new("App <no-reply@example.test>")
+            .with_resend_api_key(Some("re_secret_key".into()))
+            .with_smtp_url(Some("smtps://user:pass@smtp.example.test".into()));
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("re_secret_key"));
+        assert!(!debug.contains("user:pass"));
+        assert!(debug.contains("[REDACTED]"));
     }
 }

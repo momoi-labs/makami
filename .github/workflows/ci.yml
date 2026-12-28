@@ -3,8 +3,6 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
   workflow_call:
 
@@ -12,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -65,7 +63,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DATABASE_URL: postgres://makami:makami@localhost:5432/makami
+      MAKAMI_TEST_DATABASE_URL: postgres://makami:makami@localhost:5432/makami
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: short
     steps:

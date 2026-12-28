@@ -4,6 +4,7 @@
 //! or role-scoped apps) that still want Makami's hashed session storage,
 //! dual-cookie revocation, and `__Host-` replacement semantics.
 
+use std::fmt;
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -93,12 +94,21 @@ fn validate_identifier(ident: &str) -> Result<(), OpsError> {
 }
 
 /// Newly created session token and its persisted SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedSession {
     /// Raw 64-char hex token to place into `Set-Cookie`.
     pub token: String,
     /// SHA-256 digest stored in PostgreSQL.
     pub token_hash: [u8; 32],
+}
+
+impl fmt::Debug for IssuedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedSession")
+            .field("token", &"[REDACTED]")
+            .field("token_hash", &self.token_hash)
+            .finish()
+    }
 }
 
 /// Insert a fresh hashed session for `subject_id` expiring after `ttl`.

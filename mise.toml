@@ -33,5 +33,5 @@ cargo test
 cargo test --no-default-features --features password
 cargo test --no-default-features --features axum
 cargo test --no-default-features --features mail
-DATABASE_URL="${DATABASE_URL:-postgres://makami:makami@127.0.0.1:55442/makami}" cargo test --all-features
+MAKAMI_TEST_DATABASE_URL="${MAKAMI_TEST_DATABASE_URL:-postgres://makami:makami@127.0.0.1:55442/makami}" cargo test --all-features
 """

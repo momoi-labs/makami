@@ -1,6 +1,7 @@
 //! Multi-cookie session management with `__Host-` prefix promotion.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,12 +50,21 @@ impl SameSite {
 }
 
 /// Session token extracted from incoming `Cookie` headers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExtractedCookie {
     /// Raw session token value.
     pub token: String,
     /// `true` if the token came from the `__Host-<name>` cookie rather than the legacy `<name>` cookie.
     pub from_host_cookie: bool,
+}
+
+impl fmt::Debug for ExtractedCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedCookie")
+            .field("token", &"[REDACTED]")
+            .field("from_host_cookie", &self.from_host_cookie)
+            .finish()
+    }
 }
 
 /// Configuration for one independent session cookie and its `__Host-` variant.
@@ -196,15 +206,16 @@ impl SessionCookie {
         self.extract(headers).map(|c| c.token)
     }
 
-    /// Collect all non-empty token values present under either `__Host-<name>` or `<name>`.
+    /// Collect all non-empty token values present under either `__Host-<name>` or `<name>`,
+    /// including duplicate same-name cookies from different paths or domains.
     #[must_use]
     pub fn extract_all_tokens(&self, headers: &HeaderMap) -> Vec<String> {
         let mut tokens = Vec::new();
         for key in [self.host_name.as_str(), self.base_name.as_ref()] {
-            if let Some(value) = cookie_value(headers, key).filter(|v| !v.is_empty())
-                && !tokens.iter().any(|existing| existing == value)
-            {
-                tokens.push(value.to_owned());
+            for value in cookie_values(headers, key).filter(|v| !v.is_empty()) {
+                if !tokens.iter().any(|existing| existing == value) {
+                    tokens.push(value.to_owned());
+                }
             }
         }
         tokens
@@ -287,13 +298,20 @@ impl SessionCookie {
 /// Extract the first value for cookie `name` across all `Cookie` request headers.
 #[must_use]
 pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    cookie_values(headers, name).next()
+}
+
+fn cookie_values<'a, 'b>(
+    headers: &'a HeaderMap,
+    name: &'b str,
+) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(k, _)| *k == name)
+        .filter(move |(k, _)| *k == name)
         .map(|(_, value)| value.trim())
 }
 
@@ -335,10 +353,12 @@ impl CookiePromotions {
 
     /// Append promotion `Set-Cookie` headers for every queued cookie not already
     /// explicitly set or cleared by the response.
-    pub fn apply(&self, headers: &mut HeaderMap) {
+    ///
+    /// Returns `true` if at least one promotion `Set-Cookie` header was appended.
+    pub fn apply(&self, headers: &mut HeaderMap) -> bool {
         let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if pending.is_empty() {
-            return;
+            return false;
         }
         let existing_names: Vec<String> = headers
             .get_all(header::SET_COOKIE)
@@ -347,6 +367,7 @@ impl CookiePromotions {
             .filter_map(|raw| raw.split_once('=').map(|(name, _)| name.trim().to_owned()))
             .collect();
 
+        let mut promoted = false;
         for item in pending.iter() {
             let already_handled = existing_names
                 .iter()
@@ -359,8 +380,10 @@ impl CookiePromotions {
             {
                 headers.append(header::SET_COOKIE, host);
                 headers.append(header::SET_COOKIE, legacy);
+                promoted = true;
             }
         }
+        promoted
     }
 }
 
@@ -533,5 +556,27 @@ mod tests {
         assert!(values[0].starts_with("__Host-app_session=fresh_app;"));
         assert!(values[1].starts_with("__Host-admin_session=admin_tok;"));
         assert!(values[2].starts_with("admin_session=;"));
+    }
+
+    #[test]
+    fn extracts_duplicate_same_name_cookies_and_redacts_debug() {
+        let app = SessionCookie::new("app_session", true, true).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("app_session=first; app_session=second"),
+        );
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("app_session=second; __Host-app_session=host_secret"),
+        );
+        let tokens = app.extract_all_tokens(&headers);
+        assert_eq!(tokens, vec!["host_secret", "first", "second"]);
+        assert_eq!(app.extract_all_hashes(&headers).len(), 3);
+
+        let extracted = app.extract(&headers).unwrap();
+        let debug = format!("{extracted:?}");
+        assert!(!debug.contains("host_secret"));
+        assert!(debug.contains("[REDACTED]"));
     }
 }

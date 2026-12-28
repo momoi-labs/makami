@@ -142,9 +142,10 @@ impl RouteLimits {
             let recent = state.events.entry((idx, ip)).or_default();
             recent.retain(|t| now.duration_since(*t) < rule.window);
             if recent.len() >= rule.limit {
-                return Err(LimitExceeded {
-                    retry_after: rule.window - now.duration_since(recent[0]),
+                let retry_after = recent.first().map_or(rule.window, |oldest| {
+                    rule.window.saturating_sub(now.duration_since(*oldest))
                 });
+                return Err(LimitExceeded { retry_after });
             }
         }
 
@@ -227,22 +228,26 @@ impl MailLimiter {
     pub fn reserve(&self, email: &str) -> Option<MailSlot<'_>> {
         let key: [u8; 32] = Sha256::digest(email.as_bytes()).into();
         let now = Instant::now();
+        let retention = self.window.max(self.cooldown);
         let mut state = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .last_sweep
             .is_none_or(|last| now.duration_since(last).as_secs() >= 60)
         {
-            let window = self.window;
             state.events.retain(|_, times| {
                 times
                     .last()
-                    .is_some_and(|t| now.duration_since(*t) < window)
+                    .is_some_and(|t| now.duration_since(*t) < retention)
             });
             state.last_sweep = Some(now);
         }
         let times = state.events.entry(key).or_default();
-        times.retain(|t| now.duration_since(*t) < self.window);
-        if times.len() >= self.max_per_window
+        times.retain(|t| now.duration_since(*t) < retention);
+        let in_window = times
+            .iter()
+            .filter(|t| now.duration_since(**t) < self.window)
+            .count();
+        if in_window >= self.max_per_window
             || times
                 .last()
                 .is_some_and(|t| now.duration_since(*t) < self.cooldown)
@@ -333,5 +338,27 @@ mod tests {
                 .check("/api/auth/login", &Method::POST, client)
                 .is_ok()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_limit_rule_denies_without_panicking_and_long_cooldown_is_preserved() {
+        let deny = RouteLimits::new(vec![RouteRule::new(
+            Method::POST,
+            "/api/blocked",
+            0,
+            Duration::from_secs(30),
+        )]);
+        let err = deny
+            .check("/api/blocked", &Method::POST, ip("1.1.1.1"))
+            .unwrap_err();
+        assert_eq!(err.retry_after_secs(), 30);
+
+        let mail = MailLimiter::new(5, Duration::from_secs(10), Duration::from_secs(120));
+        let slot = mail.reserve("person@example.test").unwrap();
+        slot.commit();
+        tokio::time::advance(Duration::from_secs(65)).await;
+        assert!(mail.reserve("person@example.test").is_none());
+        tokio::time::advance(Duration::from_secs(55)).await;
+        assert!(mail.reserve("person@example.test").is_some());
     }
 }

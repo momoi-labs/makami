@@ -197,3 +197,59 @@ async fn sets_security_headers_and_promotes_multiple_cookies() {
     assert!(!res.headers().contains_key(header::CACHE_CONTROL));
     assert_eq!(res.headers()[header::X_FRAME_OPTIONS], "DENY");
 }
+
+#[tokio::test]
+async fn nested_api_router_enforces_csrf_limits_and_overrides_public_cache_on_promotion() {
+    let app_cookie = SessionCookie::new("app_session", true, true).unwrap();
+    let limits = Arc::new(RouteLimits::new(vec![RouteRule::new(
+        Method::POST,
+        "/api/auth/link/{token}",
+        1,
+        Duration::from_secs(60),
+    )]));
+    let config = ProtectConfig::new(["https://example.test"], TrustedProxies::default(), true)
+        .with_route_limits(limits)
+        .with_cookie_promotion(true);
+
+    let api = Router::new()
+        .route(
+            "/auth/link/{token}",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/public-with-promotion",
+            get(
+                move |Extension(promotions): Extension<CookiePromotions>| async move {
+                    promotions.record(&app_cookie, "secret_tok".into(), Duration::from_secs(600));
+                    ([(header::CACHE_CONTROL, "public, max-age=300")], "ok")
+                },
+            ),
+        )
+        .route_layer(ProtectLayer::new(config));
+
+    let app = Router::new().nest("/api", api);
+
+    let missing_csrf = req_with_peer(Method::POST, "/api/auth/link/abc", "8.8.8.8");
+    let res = app.clone().oneshot(missing_csrf).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let mut first = req_with_peer(Method::POST, "/api/auth/link/abc", "8.8.8.8");
+    first
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    let res = app.clone().oneshot(first).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let mut second = req_with_peer(Method::POST, "/api/auth/link/def", "8.8.8.8");
+    second
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    let res = app.clone().oneshot(second).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let promoted = req_with_peer(Method::GET, "/api/public-with-promotion", "8.8.8.8");
+    let res = app.oneshot(promoted).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(res.headers().get_all(header::SET_COOKIE).iter().count(), 2);
+}

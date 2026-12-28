@@ -13,16 +13,61 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-async fn test_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://makami:makami@127.0.0.1:55442/makami".to_owned());
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&url)
+struct IsolatedDb {
+    admin_pool: PgPool,
+    pool: PgPool,
+    schema: String,
+}
+
+impl IsolatedDb {
+    async fn setup() -> Self {
+        let url = std::env::var("MAKAMI_TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://makami:makami@127.0.0.1:55442/makami".to_owned());
+        let schema = format!("makami_test_{}", Uuid::new_v4().simple());
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to PostgreSQL 19 (run `mise run db`)");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+
+        let schema_for_conn = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(move |conn, _meta| {
+                let schema = schema_for_conn.clone();
+                Box::pin(async move {
+                    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated schema pool");
+        migrator().run(&pool).await.expect("run makami migrations");
+        Self {
+            admin_pool,
+            pool,
+            schema,
+        }
+    }
+
+    async fn teardown(self) {
+        self.pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin_pool)
         .await
-        .expect("connect to PostgreSQL 19 (run `mise run db`)");
-    migrator().run(&pool).await.expect("run makami migrations");
-    pool
+        .expect("drop isolated test schema");
+        self.admin_pool.close().await;
+    }
 }
 
 fn cookie_header_from_set_cookie(set_cookies: &HeaderMap) -> HeaderMap {
@@ -43,33 +88,50 @@ fn cookie_header_from_set_cookie(set_cookies: &HeaderMap) -> HeaderMap {
 
 #[tokio::test]
 async fn app_magic_link_flow_uuidv7_atomic_redemption_and_instant_block_revocation() {
-    let pool = test_pool().await;
-    let app_store = AppStore::new(pool.clone());
+    let db = IsolatedDb::setup().await;
+    let app_store = AppStore::new(db.pool.clone());
     let app_cookie = SessionCookie::new("app_session", true, true).unwrap();
 
-    let suffix = Uuid::new_v4().simple();
-    let email = format!("person-{suffix}@example.test");
-    let account = app_store.add_account(&email, None).await.unwrap();
+    let email = "person@example.test";
+    let account = app_store.add_account(email, None).await.unwrap();
     assert_eq!(account.id.get_version_num(), 7);
     assert!(matches!(
-        app_store.add_account(&email, None).await,
+        app_store.add_account(email, None).await,
         Err(StoreError::Conflict)
     ));
 
-    let CreateLinkOutcome::Created { token, .. } = app_store
-        .create_login_link(&email, Duration::from_secs(900), Duration::from_secs(60))
-        .await
-        .unwrap()
-    else {
-        panic!("expected link creation");
-    };
-    assert_eq!(
-        app_store
-            .create_login_link(&email, Duration::from_secs(900), Duration::from_secs(60))
-            .await
-            .unwrap(),
-        CreateLinkOutcome::Cooldown
+    let (c1, c2) = tokio::join!(
+        app_store.create_login_link(email, Duration::from_secs(900), Duration::from_secs(60)),
+        app_store.create_login_link(email, Duration::from_secs(900), Duration::from_secs(60)),
     );
+    let outcomes = [c1.unwrap(), c2.unwrap()];
+    let mut created_token = None;
+    let mut cooldown_count = 0;
+    for outcome in outcomes {
+        match outcome {
+            CreateLinkOutcome::Created { token, .. } => {
+                let debug = format!(
+                    "{:?}",
+                    CreateLinkOutcome::Created {
+                        account_id: account.id,
+                        email: email.to_owned(),
+                        token: token.clone(),
+                        expires_at: chrono::Utc::now(),
+                    }
+                );
+                assert!(!debug.contains(&token));
+                assert!(debug.contains("[REDACTED]"));
+                assert!(created_token.replace(token).is_none());
+            }
+            CreateLinkOutcome::Cooldown => cooldown_count += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        cooldown_count, 1,
+        "concurrent link creation must serialize cooldown"
+    );
+    let token = created_token.expect("exactly one link must be created");
 
     let preview = app_store.preview_login_link(&token).await.unwrap().unwrap();
     assert_eq!(preview.account_id, account.id);
@@ -127,50 +189,146 @@ async fn app_magic_link_flow_uuidv7_atomic_redemption_and_instant_block_revocati
     );
     assert_eq!(
         app_store
-            .create_login_link(&email, Duration::from_secs(900), Duration::ZERO)
+            .create_login_link(email, Duration::from_secs(900), Duration::ZERO)
             .await
             .unwrap(),
         CreateLinkOutcome::Blocked
     );
+
+    db.teardown().await;
 }
 
 #[tokio::test]
-async fn admin_temp_password_forced_change_dual_cookie_isolation_and_promotion() {
-    let pool = test_pool().await;
-    let app_store = AppStore::new(pool.clone());
-    let admin_store = AdminStore::new(pool.clone());
+async fn login_link_held_under_lock_across_expiry_cannot_be_redeemed() {
+    let db = IsolatedDb::setup().await;
+    let app_store = AppStore::new(db.pool.clone());
+    let app_cookie = SessionCookie::new("app_session", true, true).unwrap();
+
+    let email = "expiry@example.test";
+    app_store.add_account(email, None).await.unwrap();
+    let CreateLinkOutcome::Created { token, .. } = app_store
+        .create_login_link(email, Duration::from_millis(250), Duration::ZERO)
+        .await
+        .unwrap()
+    else {
+        panic!("expected created link");
+    };
+
+    let mut locker_tx = db.pool.begin().await.unwrap();
+    let token_hash = hash_token(&token);
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM login_links WHERE token_hash = $1 FOR UPDATE")
+            .bind(token_hash.as_slice())
+            .fetch_optional(&mut *locker_tx)
+            .await
+            .unwrap();
+    assert!(locked.is_some());
+
+    let store_clone = app_store.clone();
+    let token_clone = token.clone();
+    let redeem_task = tokio::spawn(async move {
+        store_clone
+            .redeem_login_link(
+                &token_clone,
+                &HeaderMap::new(),
+                &app_cookie,
+                Duration::from_secs(3600),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    locker_tx.rollback().await.unwrap();
+
+    let outcome = redeem_task.await.unwrap().unwrap();
+    assert!(
+        outcome.is_none(),
+        "link that expired while waiting on row lock must not be redeemed"
+    );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn admin_temp_password_is_one_time_enforces_change_and_isolates_cookies() {
+    let db = IsolatedDb::setup().await;
+    let app_store = AppStore::new(db.pool.clone());
+    let admin_store = AdminStore::new(db.pool.clone());
     let pw_pool = PasswordPool::new(2);
     let limiter = Arc::new(PasswordLimiter::default());
 
     let app_cookie = SessionCookie::new("app_session", true, true).unwrap();
     let admin_cookie = SessionCookie::new("admin_session", true, true).unwrap();
 
-    let suffix = &Uuid::new_v4().simple().to_string()[..10];
-    let username = format!("staff_{suffix}");
+    let username = "staff_one";
     let created = admin_store
-        .create_admin_user(&pw_pool, &username)
+        .create_admin_user(&pw_pool, username)
         .await
         .unwrap();
     assert_eq!(created.id.get_version_num(), 7);
     assert_eq!(created.temporary_password.len(), 16);
+    let created_debug = format!("{created:?}");
+    assert!(!created_debug.contains(&created.temporary_password));
+    assert!(created_debug.contains("[REDACTED]"));
 
-    let AdminLoginOutcome::Authenticated { user, cookies } = admin_store
+    let empty = HeaderMap::new();
+    let (l1, l2) = tokio::join!(
+        admin_store.login(
+            &pw_pool,
+            Arc::new(PasswordLimiter::default()),
+            username,
+            created.temporary_password.clone(),
+            None,
+            &empty,
+            &admin_cookie,
+            Duration::from_secs(12 * 3600),
+        ),
+        admin_store.login(
+            &pw_pool,
+            Arc::new(PasswordLimiter::default()),
+            username,
+            created.temporary_password.clone(),
+            None,
+            &empty,
+            &admin_cookie,
+            Duration::from_secs(12 * 3600),
+        ),
+    );
+    let logins = [l1.unwrap(), l2.unwrap()];
+    let mut authed = None;
+    let mut rejected = 0;
+    for outcome in logins {
+        let debug = format!("{outcome:?}");
+        assert!(!debug.contains("Set-Cookie"));
+        match outcome {
+            AdminLoginOutcome::Authenticated { user, cookies } => {
+                assert!(debug.contains("[REDACTED]"));
+                assert!(authed.replace((user, cookies)).is_none());
+            }
+            AdminLoginOutcome::InvalidCredentials => rejected += 1,
+        }
+    }
+    assert_eq!(rejected, 1, "temporary password must be consumed once");
+    let (user, cookies) = authed.expect("one temporary login must succeed");
+    assert!(user.must_change_password);
+
+    let replay = admin_store
         .login(
             &pw_pool,
             Arc::clone(&limiter),
-            &username,
+            username,
             created.temporary_password.clone(),
             None,
-            &HeaderMap::new(),
+            &empty,
             &admin_cookie,
             Duration::from_secs(12 * 3600),
         )
         .await
-        .unwrap()
-    else {
-        panic!("expected admin authentication");
-    };
-    assert!(user.must_change_password);
+        .unwrap();
+    assert!(
+        matches!(replay, AdminLoginOutcome::InvalidCredentials),
+        "consumed temporary password must not be reusable"
+    );
 
     let admin_headers = cookie_header_from_set_cookie(&cookies);
     assert!(
@@ -196,7 +354,7 @@ async fn admin_temp_password_forced_change_dual_cookie_isolation_and_promotion()
         .unwrap();
     assert_eq!(promoted_user.id, created.id);
     let mut response_headers = HeaderMap::new();
-    promotions.apply(&mut response_headers);
+    assert!(promotions.apply(&mut response_headers));
     assert_eq!(
         response_headers.get_all(header::SET_COOKIE).iter().count(),
         2
@@ -209,7 +367,7 @@ async fn admin_temp_password_forced_change_dual_cookie_isolation_and_promotion()
                 created.id,
                 "too-short".into(),
                 PasswordPolicy::default(),
-                SessionRetention::KeepAll,
+                SessionRetention::RevokeAll,
             )
             .await
             .is_err()
@@ -242,4 +400,6 @@ async fn admin_temp_password_forced_change_dual_cookie_isolation_and_promotion()
             .is_none(),
         "disabled admin sessions must be revoked immediately"
     );
+
+    db.teardown().await;
 }
