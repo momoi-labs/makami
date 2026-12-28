@@ -14,7 +14,7 @@ with opt-in Cargo features and explicit security configuration (no silent defaul
 | `password` | No | Bounded Argon2id `PasswordPool` (`Semaphore` + `spawn_blocking` + `DUMMY_HASH`), single-flight/backoff `PasswordLimiter`, temporary password generation, password policy (`>= 12` chars), and username/email normalization. |
 | `axum` | No | `TrustedProxies` + `resolve_client_ip` (RFC-reserved & Cloudflare filtering, IPv6 `/64` masking), configurable `RouteLimits`, RAII `MailLimiter`/`MailSlot`, and `ProtectLayer` / `protect_middleware` (CSRF, security headers, cookie promotion). |
 | `mail` | No | `Mailer` supporting Resend, SMTP (`lettre` + `rustls`/`aws-lc-rs`), stdout, and an in-memory test sink, with fail-fast HTTPS validation (`validate(https, allow_stdout)`). |
-| `postgres` | No | PostgreSQL 19 schema-agnostic session helpers (`postgres::ops`) plus the restricted `/app` + `/admin` store kit (`postgres::store`) using native `uuidv7()`, `clock_timestamp()` atomic link redemption, `FOR SHARE` password revalidation, and immediate revocation on block/disable. |
+| `postgres` | No | PostgreSQL 19 schema-agnostic session helpers (`postgres::ops`) plus the restricted `/app` + `/admin` store kit (`postgres::store`) using native `uuidv7()`, `clock_timestamp()` atomic link redemption, `FOR NO KEY UPDATE` password revalidation, and immediate revocation on block/disable. |
 
 ## Quick Examples
 
