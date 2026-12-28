@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.png">
+  <img src="assets/banner-light.png" width="100%" alt="A white wolf with a turquoise mane guards a vermilion torii overlooking misty mountains.">
+</picture>
+
 # makami
 
 Authentication and HTTP security primitives for Rust web services.
@@ -93,23 +99,6 @@ using crates.io Trusted Publishing (OIDC via `rust-lang/crates-io-auth-action@v1
    already on crates.io, publishes with `cargo publish --locked` if missing, and creates the
    matching `v<version>` tag and GitHub Release.
 3. Non-release pushes to `main` are no-ops once the current version and release already exist.
-
-### One-time crates.io bootstrap
-
-crates.io Trusted Publishing cannot create a brand-new crate. Before the first automated publish:
-
-1. Publish `0.1.0` once manually from a maintainer machine:
-   ```bash
-   cargo publish --locked
-   ```
-2. Open `https://crates.io/crates/makami/settings` and add a **GitHub** Trusted Publisher:
-   - **Repository owner:** `momoi-labs`
-   - **Repository name:** `makami`
-   - **Workflow filename:** `release.yml`
-   - **Environment:** *(leave empty)*
-3. Trigger the `Release` workflow manually (`workflow_dispatch`) to backfill the `v0.1.0` tag and
-   GitHub Release. Until step 1 is complete, pushes to `main` remain green and print these
-   instructions.
 
 ## License
 
