@@ -35,7 +35,12 @@ assert_eq!(admin_cookie.active_name(), "__Host-admin_session");
 
 ### Axum protection middleware with explicit route limits
 
+`ProtectLayer` extracts peer addresses from Axum's `ConnectInfo<SocketAddr>`. Serve the router
+with `into_make_service_with_connect_info::<SocketAddr>()`; when `ConnectInfo` is omitted,
+`ClientIp` resolves to `None` and per-IP route limits are skipped.
+
 ```rust,ignore
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use axum::http::{HeaderValue, Method};
@@ -56,6 +61,12 @@ let config = ProtectConfig::new(["https://example.com"], TrustedProxies::parse("
     .with_cookie_promotion(true);
 
 let router = router.route_layer(ProtectLayer::new(config));
+let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+axum::serve(
+    listener,
+    router.into_make_service_with_connect_info::<SocketAddr>(),
+)
+.await?;
 ```
 
 ### PostgreSQL 19 store kit

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::Json;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -186,11 +186,16 @@ fn apply_response_headers(
 ) {
     let headers = response.headers_mut();
     if is_api {
-        headers
-            .entry(header::CACHE_CONTROL)
-            .or_insert(HeaderValue::from_static("private, no-store"));
-        if let Some(promotions) = promotions {
-            promotions.apply(headers);
+        let promoted = promotions.is_some_and(|p| p.apply(headers));
+        if promoted {
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+        } else {
+            headers
+                .entry(header::CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static("private, no-store"));
         }
     }
     headers.insert(
@@ -224,7 +229,11 @@ fn precheck_request(
     config: &ProtectConfig,
     req: &mut Request,
 ) -> Result<(bool, Option<CookiePromotions>), Response> {
-    let is_api = config.is_api_path(req.uri().path());
+    let request_path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().path(), |orig| orig.0.path());
+    let is_api = config.is_api_path(request_path);
     let promotions =
         (is_api && config.secure && config.enable_cookie_promotion).then(CookiePromotions::default);
     if !is_api {
@@ -236,7 +245,7 @@ fn precheck_request(
     let matched_path = req
         .extensions()
         .get::<MatchedPath>()
-        .map_or_else(|| req.uri().path(), MatchedPath::as_str);
+        .map_or(request_path, MatchedPath::as_str);
     let ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
