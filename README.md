@@ -72,6 +72,34 @@ mise run lint-migrations # lint SQL migrations with Squawk
 mise run check           # fmt, squawk, feature-matrix clippy, rustdoc, and all tests
 ```
 
+## Releasing
+
+Publishing to crates.io is automated via [`.github/workflows/release.yml`](.github/workflows/release.yml)
+using crates.io Trusted Publishing (OIDC via `rust-lang/crates-io-auth-action@v1`):
+
+1. Bump `version` in `Cargo.toml`, update `Cargo.lock` (`cargo check`), and merge to `main`.
+2. `release.yml` runs the full CI workflow (`ci.yml`), verifies whether `makami` `<version>` is
+   already on crates.io, publishes with `cargo publish --locked` if missing, and creates the
+   matching `v<version>` tag and GitHub Release.
+3. Non-release pushes to `main` are no-ops once the current version and release already exist.
+
+### One-time crates.io bootstrap
+
+crates.io Trusted Publishing cannot create a brand-new crate. Before the first automated publish:
+
+1. Publish `0.1.0` once manually from a maintainer machine:
+   ```bash
+   cargo publish --locked
+   ```
+2. Open `https://crates.io/crates/makami/settings` and add a **GitHub** Trusted Publisher:
+   - **Repository owner:** `momoi-labs`
+   - **Repository name:** `makami`
+   - **Workflow filename:** `release.yml`
+   - **Environment:** *(leave empty)*
+3. Trigger the `Release` workflow manually (`workflow_dispatch`) to backfill the `v0.1.0` tag and
+   GitHub Release. Until step 1 is complete, pushes to `main` remain green and print these
+   instructions.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
